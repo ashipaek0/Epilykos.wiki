@@ -1,5 +1,3 @@
-# Development Guide – Epilykos
-
 This guide explains how to extend Epilykos with new visual blocks, data sources, and metrics. Intended for developers comfortable with **JavaScript**, **Node.js**, **SQLite**, and basic **CSS/HTML**.
 
 ---

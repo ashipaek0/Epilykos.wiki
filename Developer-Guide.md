@@ -1,6 +1,6 @@
-# 🛠️ Developer Guide – Energy Dashboard
+# 🛠️ Development Guide – Epilykos
 
-Welcome! This guide explains how to extend the Energy Dashboard with new visual blocks, data sources, and metrics. It's intended for developers comfortable with **JavaScript**, **Node.js**, **SQLite**, and basic **CSS/HTML**.
+Welcome! This guide explains how to extend Epilykos with new visual blocks, data sources, and metrics. It's intended for developers comfortable with **JavaScript**, **Node.js**, **SQLite**, and basic **CSS/HTML**.
 
 > **Note:** The project is fully modularised. Backend code in `modules/`, frontend in `public/js/` (ES modules). Monolithic `script.js` and `server.js` are history.
 

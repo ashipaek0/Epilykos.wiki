@@ -1,117 +1,117 @@
-# 🛠️ Development Guide – Epilykos
+# Development Guide – Epilykos
 
-Welcome! This guide explains how to extend Epilykos with new visual blocks, data sources, and metrics. It's intended for developers comfortable with **JavaScript**, **Node.js**, **SQLite**, and basic **CSS/HTML**.
-
-> **Note:** The project is fully modularised. Backend code in `modules/`, frontend in `public/js/` (ES modules). Monolithic `script.js` and `server.js` are history.
-
----
-
-## 📋 Quick Navigation
-
-- [Prerequisites](#prerequisites)
-- [Architecture Overview](#architecture-overview)
-- [Adding a New Block Type](#adding-a-new-block-type)
-- [Adding a New Metric / Data Source](#adding-a-new-metric--data-source)
-- [Aggregated Endpoint](#understanding-the-aggregated-endpoint)
-- [WebSocket Real-Time Updates](#working-with-websocket-real‑time-updates)
-- [Coding Conventions](#coding-conventions)
-- [Testing](#testing-your-changes)
-- [Complete Example](#complete-example-adding-a-frequency-card-block)
-- [FAQ](#faq--troubleshooting)
+This guide explains how to extend Epilykos with new visual blocks, data sources, and metrics. Intended for developers comfortable with **JavaScript**, **Node.js**, **SQLite**, and basic **CSS/HTML**.
 
 ---
 
 ## Prerequisites
 
-✅ Node.js 18+  
-✅ Energy Dashboard installation (Docker or local)  
-✅ JavaScript ES6+ (including ES modules)  
-✅ Async/await patterns  
-✅ Basic SQL (optional)  
-✅ Familiar with HTML/CSS  
+- Node.js 18+
+- Epilykos installed (Docker or local)
+- JavaScript ES6+ (ES modules)
+- Async/await patterns
+- Basic SQL (optional)
+- Familiar with HTML/CSS
 
 ---
 
-## 🏗️ Architecture Overview
+## Architecture Overview
 
-### Backend Organization (`modules/`)
+### Backend (`modules/`)
 
 | Module | Responsibility |
-|--------|-----------------|
-| `database.js` | SQLite connection, `getConfig()`, `setConfig()`, lazy DB access |
-| `auth.js` | Basic auth, rate limiting, CSRF protection |
-| `ha.js` | Home Assistant polling and entity fetching |
-| `mqtt.js` | MQTT broker connections and subscriptions |
-| `modbus.js` | Modbus TCP and serial device polling |
+|--------|----------------|
+| `database.js` | SQLite connection, `getConfig()`, `setConfig()` |
+| `sessionAuth.js` | Session-based auth, CSRF, rate limiting |
+| `ha.js` | Home Assistant polling, entity fetching |
+| `mqtt.js` | MQTT broker connections, topic subscriptions |
+| `modbus.js` | Modbus TCP/Serial polling |
 | `external.js` | External REST API polling |
+| `bms.js` | Bluetooth BMS bridge polling |
 | `history.js` | Populate legacy `history` table from `latest_metrics` |
 | `grid.js` | Grid status polling, timeline, uptime hours |
-| `solar.js` | Solar forecast, power integration calculations |
-| `savings.js` | Compute PV savings (today/week/month/all-time) |
-| `metrics.js` | Get current metrics and historical data |
-| `dashboard-config.js` | Manage dashboard layout (JSON storage) |
-| `backup.js` | Database backup/restore functionality |
+| `solar.js` | Solar forecast (Solcast/Open-Meteo), power integration |
+| `savings.js` | PV savings (today/week/month/all-time) |
+| `metrics.js` | Current metrics, metric history |
+| `metricsManager.js` | User-created metrics CRUD |
+| `dashboard-config.js` | Dashboard layout (JSON storage) |
+| `backup.js` | Database backup/restore |
+| `logger.js` | Winston structured logging |
+| `utils.js` | Grid state parser |
 
-### Frontend Organization (`public/js/`)
+### Frontend (`public/js/`)
 
-All frontend code is **ES modules** loaded via `<script type="module">` in `index.html`.
+All ES modules loaded via `<script type="module">`.
 
 | Module | Purpose |
 |--------|---------|
-| `main.js` | Entry point – theme init, config load, WebSocket, polling fallback |
-| `dashboard.js` | Load and render dashboard, handle tab switching |
-| `updater.js` | `updateAllComponents()` (REST), `updateWithState(state)` (WebSocket) |
-| `components/index.js` | Export all `componentBuilders` object |
-| `components/*.js` | Individual block types (builder + update functions) |
+| `main.js` | Entry point — theme, config load, WebSocket, polling fallback |
+| `dashboard.js` | CSS Grid layout + SortableJS drag-to-reorder |
+| `updater.js` | `updateWithState(state)` dispatches to all active block updaters |
+| `components/index.js` | `componentBuilders` registry |
+| `components/*.js` | Individual block builders + updaters |
 | `api.js` | Centralised fetch calls |
-| `charts.js` | Chart.js lifecycle, range selectors, filtering |
-| `theme.js` | Light/dark mode toggle |
-| `forecast.js` | Solar forecast rendering |
+| `charts.js` | Chart.js lifecycle, range selectors, configurable datasets |
+| `theme.js` | Light/dark mode |
+| `forecast.js` | Solar forecast sparkline + weather rendering |
 | `tables.js` | Lazy-load data tables |
-| `grid.js` | Grid card helpers |
-| `utils.js` | Shared utilities |
+| `grid.js` | Grid card helpers (timeline, formatting) |
+| `utils/blockId.js` | Block ID generation |
 
-### Data Flow Architecture
+### Data Flow
 
 ```
-Backend Polling (30s)
-    ↓
-Build dashboard state
-    ↓
-Broadcast via WebSocket to connected clients
-    ↓
-Frontend calls updateWithState(state)
-    ↓
-Blocks update instantly
-    ↓
-Fallback: If WebSocket fails
-    ↓
-setInterval calls updateAllComponents() every 60s
+Backend Polling (30s interval)
+    → buildDashboardState()
+    → broadcast via WebSocket to all clients
+    → Frontend updateWithState(state)
+    → Each active block's updater reads state.metrics
+
+Fallback: WebSocket fails → setInterval polls /api/dashboard-state every 60s
 ```
+
+### Dashboard Layout
+
+Blocks live in a **12-column CSS Grid** (`#dashboard-container`). Each block has:
+- `colSpan` — grid-column span (1–12, defaults to 12). Controls width.
+- `rowSpan` — optional `min-height` in px (0 = auto, content-determined).
+- `config.metrics` — per-block metric name overrides (see below).
+
+**Drag-to-reorder**: SortableJS enables drag-reorder on the dashboard for authenticated users. Order persists on drop.
+
+**Block wrappers** (`.dashboard-block`) are transparent flex columns. Each component handles its own card styling internally.
 
 ---
 
-## ✨ Adding a New Block Type
+## Adding a New Block Type
 
-A **block** is a reusable dashboard widget. Adding one involves frontend changes only (no database modifications).
+A block is a reusable dashboard widget. Adding one involves frontend changes only — no database modifications.
 
-### Step 1: Create the Builder Function
+### Step 1: Create the Builder
 
 Create `public/js/components/myBlock.js`:
 
 ```javascript
 export function buildMyBlock(block = {}) {
   const config = block.config || {};
-  
+  const metrics = config.metrics || {};
+  // Optional: extract configurable metric names with defaults
+  const myMetric = metrics.my_value || 'default_metric_name';
+
   const container = document.createElement('div');
-  container.className = 'my-block';
-  container.id = 'my-block-container';
-  
+  container.className = 'my-block card';
+  container.style.background = 'var(--card-bg)';
+  container.style.borderRadius = 'var(--radius)';
+  container.style.padding = '1rem';
+  container.style.boxShadow = 'var(--shadow)';
+  container.style.border = '1px solid var(--border)';
+  container.dataset.metricMap = JSON.stringify({ value: myMetric });
+
   container.innerHTML = `
-    <div class="my-block-title">${escapeHtml(config.title || 'My Block')}</div>
-    <div class="my-block-value" id="my-block-value">--</div>
+    <h3 style="margin:0 0 0.5rem 0;">${escapeHtml(config.title || 'My Block')}</h3>
+    <div class="my-block-value" data-metric="${escapeHtml(myMetric)}">--</div>
   `;
-  
+
   return container;
 }
 
@@ -122,11 +122,7 @@ function escapeHtml(str) {
 }
 ```
 
-**Best Practices:**
-- Use semantic class names
-- Escape all user-provided text via `escapeHtml()`
-- Store config in `block.config` object
-- Return a single container element
+**Pattern**: Store metric names on `container.dataset.metricMap` as JSON. Use `data-metric` attributes on value elements. Provide sensible defaults for backward compatibility.
 
 ### Step 2: Register the Builder
 
@@ -136,39 +132,45 @@ Edit `public/js/components/index.js`:
 import { buildMyBlock } from './myBlock.js';
 
 export const componentBuilders = {
-  // ... existing builders ...
+  // ...existing...
   'my-block': buildMyBlock
 };
 ```
 
-The key (e.g., `'my-block'`) must be unique and match what you'll reference in the settings UI.
+### Step 3: Create the Updater
 
-### Step 3: Create the Update Function
-
-Add to `public/js/components/myBlock.js`:
+In `public/js/components/myBlock.js`:
 
 ```javascript
 export function updateMyBlock(state) {
-  const el = document.getElementById('my-block-value');
-  if (!el) return; // Block not in DOM
-  
-  const value = state.metrics?.some_metric?.value;
-  if (value !== undefined) {
-    el.textContent = value.toFixed(2);
+  const container = document.querySelector('.my-block');
+  if (!container) return;
+
+  let metricsMap;
+  try {
+    metricsMap = JSON.parse(container.dataset.metricMap);
+  } catch (e) { return; }
+
+  const metricName = metricsMap.value;
+  if (!metricName) return;
+
+  const val = state.metrics?.[metricName]?.value;
+  if (val !== undefined && val !== null) {
+    const el = container.querySelector('.my-block-value');
+    if (el) el.textContent = val.toFixed(1);
   }
 }
 ```
 
 The `state` object contains:
-- `state.current` – current power (kW)
-- `state.metrics` – all latest metrics
-- `state.savings` – savings values
-- `state.gridStatus` – grid state
-- `state.gridHours` – uptime hours
-- `state.powerHistory` – 24h power data
-- `state.dailyEnergyBar` – 7d energy data
+- `state.metrics` — `{ metricName: { value, timestamp } }` — all latest metrics
+- `state.current` — latest power values in kW
+- `state.savings` — computed savings
+- `state.gridStatus` / `state.gridHours` / `state.gridTimeline` — grid data
+- `state.powerHistory` — 24h power time series
+- `state.dailyEnergyBar` — 7d energy time series
 
-### Step 4: Register the Update Function
+### Step 4: Register the Updater
 
 Edit `public/js/updater.js`:
 
@@ -180,7 +182,7 @@ export function updateWithState(state) {
     db => db.id === dashboardConfig.activeDashboard
   )?.layout || [];
 
-  // ... existing updates ...
+  // ...existing updates...
 
   if (activeLayout.some(b => b.type === 'my-block')) {
     updateMyBlock(state);
@@ -188,101 +190,83 @@ export function updateWithState(state) {
 }
 ```
 
-This ensures your update function only runs if the block is in the current dashboard.
+### Step 5: Register in Settings
 
-### Step 5: Register in Settings UI
-
-Edit `public/settings.js`. Find `renderDashboardBlockEditor()` and add your block to the dropdown:
+Edit `public/settings.js`, find `renderDashboardBlockEditor()` and add to the type dropdown:
 
 ```html
 <option value="my-block">My Block</option>
 ```
 
-Now users can select "My Block" when editing their dashboard layout.
-
-### Step 6: (Optional) Add Per-Block Configuration
-
-If your block has options (title, visibility toggle, etc.), extend the config panel in `settings.js`:
+Also add a config panel. In the config button handler:
 
 ```javascript
-// Inside the block editor button click handler
-else if (block.type === 'my-block') {
+} else if (block.type === 'my-block') {
+  const currentMetrics = block.config?.metrics || {};
   configPanel.innerHTML = `
-    <label>Title</label>
-    <input type="text" class="config-title" 
-      value="${escapeHtml(block.config?.title || '')}">
-    <label>Show gauge?</label>
-    <input type="checkbox" class="config-show-gauge" 
-      ${block.config?.showGauge ? 'checked' : ''}>
-    <button class="fetch-btn save-config">Save</button>
-  `;
-  
-  // Save handler
-  configPanel.querySelector('.save-config').addEventListener('click', () => {
-    block.config = {
-      title: configPanel.querySelector('.config-title').value,
-      showGauge: configPanel.querySelector('.config-show-gauge').checked
-    };
-    saveConfig(); // trigger save
+    <label>Block Title</label>
+    <input type="text" class="config-title" value="${escapeHtml(block.config?.title || '')}" style="width:100%; margin-bottom:0.5rem;">
+    <label>Value Metric</label>
+    <select class="config-metric" data-role="value" style="width:100%; margin-bottom:0.5rem;">${generateMetricOptionsHtml(currentMetrics.value)}</select>
+    <button class="fetch-btn save-config">Save</button>`;
+}
+```
+
+And in the save handler:
+
+```javascript
+} else if (block.type === 'my-block') {
+  block.config.title = configPanel.querySelector('.config-title')?.value || '';
+  block.config.metrics = {};
+  configPanel.querySelectorAll('.config-metric').forEach(select => {
+    const role = select.dataset.role;
+    if (select.value) block.config.metrics[role] = select.value;
   });
 }
 ```
 
-Then in your builder and updater, read `block.config.title` and `block.config.showGauge`.
+The `generateMetricOptionsHtml()` helper is already available in settings.js — it populates `<select>` elements from the global `allMetrics` list.
 
-### Step 7: (Optional) Add CSS
+### Step 6: Add CSS
 
-Add styling to `public/style.css`:
+Add to `public/style.css`:
 
 ```css
-.my-block {
-  padding: 1rem;
-  background: var(--bg-secondary);
-  border-radius: 8px;
-  border: 1px solid var(--border-color);
-}
-
-.my-block-title {
-  font-weight: 600;
-  margin-bottom: 0.5rem;
-  color: var(--text-secondary);
-  font-size: 0.875rem;
-}
-
 .my-block-value {
-  font-size: 1.5rem;
-  font-weight: bold;
+  font-size: var(--fs-large);
+  font-weight: 600;
   color: var(--text);
 }
 ```
 
 ---
 
-## 🔌 Adding a New Metric / Data Source
+## Adding a New Metric / Data Source
 
-### Option A: Use an Existing Data Source
+### Option A: Use an Existing Source
 
-If your data comes from **Home Assistant**, **MQTT**, **Modbus**, or an **external REST API**:
+If your data comes from **Home Assistant**, **MQTT**, **Modbus**, or **external REST API**:
 
 1. Go to **Settings** → appropriate device section
 2. Click **+ Add Metric Mapping**
 3. Enter metric name (e.g., `grid_frequency`)
-4. Map to entity ID, MQTT topic, Modbus register, or JSON path
-5. Click **Save**
+4. Map to entity ID / MQTT topic / Modbus register / JSON path
+5. Click **Save All Settings**
 
-The backend immediately starts collecting the metric. It appears in `latest_metrics` and is available to all blocks.
+The backend immediately starts collecting. The metric appears in `latest_metrics` and is available to all blocks.
 
-### Option B: Add a Completely New Data Source Type
+### Option B: New Data Source Type
 
 Create `modules/mySource.js`:
 
 ```javascript
 const { getConfig, getDb } = require('./database');
+const { logger } = require('./logger');
 
 async function pollMySource() {
   const sources = JSON.parse(getConfig('my_sources') || '[]');
   if (!sources.length) return;
-  
+
   const db = getDb();
   const metricInsert = db.prepare(
     'INSERT OR IGNORE INTO metrics (timestamp, metric, value) VALUES (?, ?, ?)'
@@ -294,10 +278,8 @@ async function pollMySource() {
   for (const src of sources) {
     if (!src.enabled) continue;
     try {
-      // Your custom polling logic
       const data = await fetchFromMySource(src);
       const now = Math.floor(Date.now() / 1000);
-      
       for (const [metric, value] of Object.entries(data)) {
         if (value !== undefined && !isNaN(value)) {
           metricInsert.run(now, metric, value);
@@ -305,294 +287,187 @@ async function pollMySource() {
         }
       }
     } catch (err) {
-      console.error(`MySource ${src.name} error:`, err.message);
+      logger.error(`MySource ${src.name} error: ${err.message}`);
     }
   }
 }
 
 function startMySourcePolling() {
-  const interval = setInterval(pollMySource, 60000);
+  setInterval(pollMySource, 60000);
   pollMySource();
-  return interval;
-}
-
-async function fetchFromMySource(src) {
-  // Your implementation
-  return { metric1: value1, metric2: value2 };
 }
 
 module.exports = { startMySourcePolling };
 ```
 
-Then in `server.js`:
+Register in `server.js`:
 
 ```javascript
 const { startMySourcePolling } = require('./modules/mySource');
-
-// After setupMqtt()
-const mySourceInterval = startMySourcePolling();
+// After other polling setup:
+startMySourcePolling();
 ```
 
-Add settings UI in `public/settings.html` and `public/settings.js` to manage your source (similar to external sources).
+Add the config key to `database.js` essentials list:
+```javascript
+const essentialKeys = [ ..., 'my_sources' ];
+```
+
+Add settings UI in `public/settings.html` and `public/settings.js` (follow the external sources pattern).
 
 ---
 
-## 📊 Understanding the Aggregated Endpoint
+## Understanding the Aggregated Endpoint
 
-The `/api/dashboard-state` endpoint returns **all data** needed by the dashboard in a single request. Built by `buildDashboardState()` in `server.js`.
+`/api/dashboard-state` returns all data in one request. Built by `buildDashboardState()` in `server.js`.
 
-If your block needs custom data not currently included, extend `buildDashboardState()`:
+To add custom data, extend `buildDashboardState()`:
 
 ```javascript
 async function buildDashboardState() {
-  // ... existing queries ...
-  
+  // ...existing queries...
+
   const myExtraData = db.prepare('SELECT ...').all();
-  
+
   return {
-    // ... existing fields ...
+    // ...existing fields...
     myExtraData
   };
 }
 ```
 
-Then access it in your update function:
+Then in your updater: `state.myExtraData`.
 
-```javascript
-export function updateMyBlock(state) {
-  const data = state.myExtraData;
-  // render with data
-}
-```
-
-**Best Practice:** Always prefer extending the aggregated endpoint over creating new API calls.
+**Prefer extending the aggregated endpoint** over creating new API routes — it keeps WebSocket broadcasts efficient.
 
 ---
 
-## ⚡ Working with WebSocket Real‑Time Updates
+## WebSocket Real-Time Updates
 
-The backend broadcasts new state to all connected clients after every successful polling cycle (every 30s). The frontend receives it and calls `updateWithState(state)`.
+The backend broadcasts new state after every polling cycle (30s). Frontend receives it and calls `updateWithState(state)`.
 
-### Server-Side Broadcasting
-
-Handled automatically in `server.js` after `pollAllSources()`:
+### Client-side (main.js)
 
 ```javascript
-const state = await buildDashboardState();
-broadcastDashboardState(state);
+ws.onmessage = (event) => {
+  const message = JSON.parse(event.data);
+  if (message.type === 'dashboard-state') {
+    updateWithState(message.data);
+  }
+};
 ```
 
-### Client-Side WebSocket Handling
-
-Managed in `main.js`:
-
-```javascript
-let ws;
-
-function connectWebSocket() {
-  const protocol = window.location.protocol === 'https:' ? 'wss' : 'ws';
-  ws = new WebSocket(`${protocol}://${window.location.host}`);
-
-  ws.onmessage = (event) => {
-    try {
-      const state = JSON.parse(event.data);
-      updateWithState(state);
-    } catch (err) {
-      console.error('WebSocket parse error:', err);
-    }
-  };
-
-  ws.onclose = () => {
-    console.log('WebSocket closed, falling back to polling');
-    // Polling fallback activated
-  };
-}
-
-connectWebSocket();
-```
+WebSocket closed → automatic fallback to 60s polling via `updateAllComponents()`.
 
 ### Custom Broadcast Triggers
 
-If your custom data source updates asynchronously (e.g., MQTT message), trigger a broadcast:
+If your data source updates asynchronously (e.g., MQTT message received), trigger a broadcast:
 
 ```javascript
-// Inside MQTT message handler
 const state = await buildDashboardState();
 broadcastDashboardState(state);
 ```
 
-**No additional client-side work required** – new blocks automatically benefit from real-time updates.
+No additional client-side work needed — blocks benefit from real-time updates automatically.
 
 ---
 
-## 🔐 Coding Conventions
+## Coding Conventions
 
 ### Security
 
 ```javascript
-// ❌ NEVER use eval() or dynamic code execution
-// ❌ NEVER use innerHTML with user input
-element.innerHTML = userInput; // DANGEROUS
-
-// ✅ Use textContent for user data
+// Use textContent for user data (not innerHTML)
 element.textContent = userInput;
 
-// ✅ Use parameterised queries
-db.prepare('SELECT * FROM metrics WHERE metric = ?').all(metricName);
+// Escape HTML when innerHTML is unavoidable
+element.innerHTML = `<div>${escapeHtml(userInput)}</div>`;
 
-// ✅ Use escapeHtml() for HTML attributes
-element.setAttribute('data-value', escapeHtml(userInput));
+// Use parameterised SQL queries
+db.prepare('SELECT * FROM metrics WHERE metric = ?').all(metricName);
 ```
 
-### Frontend Modules
+### Frontend
 
 ```javascript
-// ✅ Use named exports
-export function buildMyBlock() { ... }
+// Named exports
+export function buildMyBlock(block = {}) { ... }
 export function updateMyBlock(state) { ... }
 
-// ✅ Import as needed
-import { buildMyBlock, updateMyBlock } from './myBlock.js';
-
-// ✅ Use dynamic imports for lazy loading
+// Lazy imports for heavy modules
 const module = await import('./charts.js');
+
+// Store config on DOM for updater access
+container.dataset.metricMap = JSON.stringify(metrics);
+
+// Check for element existence before updating
+const el = document.getElementById('my-element');
+if (!el) return;
+
+// Check value exists before displaying
+const val = state.metrics?.[name]?.value;
+if (val === undefined || val === null) return;
 ```
 
-### Backend Modules
+### Backend
 
 ```javascript
-// ✅ Use lazy database access
+// Lazy DB access
 const { getDb } = require('./database');
 const db = getDb();
 
-// ✅ Cache prepared statements
+// Cache prepared statements
 let cachedStmt = null;
 function getMyStmt() {
-  if (!cachedStmt) {
-    cachedStmt = getDb().prepare('SELECT ...');
-  }
+  if (!cachedStmt) cachedStmt = getDb().prepare('SELECT ...');
   return cachedStmt;
 }
 
-// ✅ Handle errors in polling without crashing
+// Polling functions never throw — log and continue
 async function pollMySource() {
-  try {
-    // ...
-  } catch (err) {
-    console.error('Poll error:', err.message);
-    // Silent fail – loop continues
-  }
-}
-```
-
-### Error Handling
-
-```javascript
-// ✅ Polling functions never throw – they log and continue
-async function pollMySource() {
-  try {
-    // ...
-  } catch (err) {
-    console.error('MySource error:', err.message);
-  }
-}
-
-// ✅ Frontend update functions check for null/undefined
-export function updateMyBlock(state) {
-  const el = document.getElementById('my-block-value');
-  if (!el) return; // Block not in DOM
-  
-  const value = state.metrics?.my_metric?.value;
-  if (value === undefined) return; // No data yet
-  
-  el.textContent = value;
+  try { /* ... */ }
+  catch (err) { logger.error('Poll error:', err.message); }
 }
 ```
 
 ---
 
-## 🧪 Testing Your Changes
+## Complete Example: Frequency Card
 
-### Backend Testing
-
-```bash
-# Start server
-npm start
-
-# Watch console for polling logs
-# Test API endpoint
-curl http://localhost:3000/api/dashboard-state | jq '.'
-
-# Check database
-sqlite3 ./data/energy.db "SELECT * FROM latest_metrics LIMIT 10;"
-```
-
-### Frontend Testing
-
-1. **Hard refresh** browser (Ctrl+Shift+R)
-2. **Open console** (F12) – watch for errors
-3. **Go to Settings** → add your block → Save
-4. **Return to main** view and observe
-5. **Network tab** – filter for WebSocket frames (type "ws")
-6. **Monitor live updates** every 30s via WebSocket
-
-### Debugging WebSocket
-
-Add logging to `main.js`:
-
-```javascript
-ws.onmessage = (event) => {
-  console.log('🔄 WebSocket update received');
-  const state = JSON.parse(event.data);
-  console.log('State:', state);
-  updateWithState(state);
-};
-
-ws.onerror = (err) => {
-  console.error('❌ WebSocket error:', err);
-};
-```
-
----
-
-## 💡 Complete Example: Adding a Frequency Card Block
-
-We'll add a block displaying grid frequency with colour coding.
-
-### 1. Create the Block
-
-Create `public/js/components/frequencyCard.js`:
+### 1. Create `public/js/components/frequencyCard.js`
 
 ```javascript
 export function buildFrequencyCard(block = {}) {
   const config = block.config || {};
-  
+  const metrics = config.metrics || {};
+  const freqMetric = metrics.frequency || 'grid_frequency';
+
   const container = document.createElement('div');
   container.className = 'stat-card';
-  container.id = 'frequency-card';
-  
+  container.dataset.metricMap = JSON.stringify({ frequency: freqMetric });
+
   container.innerHTML = `
     <div class="stat-label">${escapeHtml(config.title || 'Grid Frequency')}</div>
-    <div class="stat-value" id="frequency-value">-- Hz</div>
+    <div class="stat-value" data-metric="${escapeHtml(freqMetric)}">-- Hz</div>
   `;
-  
   return container;
 }
 
 export function updateFrequencyCard(state) {
-  const el = document.getElementById('frequency-value');
-  if (!el) return;
-  
-  const freq = state.metrics?.grid_frequency?.value;
-  if (freq !== undefined) {
+  const container = document.querySelector('.stat-card');
+  if (!container) return;
+
+  let metricsMap;
+  try { metricsMap = JSON.parse(container.dataset.metricMap); }
+  catch (e) { return; }
+
+  const freq = state.metrics?.[metricsMap.frequency]?.value;
+  if (freq === undefined) return;
+
+  const el = container.querySelector('.stat-value');
+  if (el) {
     el.textContent = `${freq.toFixed(2)} Hz`;
-    
-    // Colour coding: green if normal (47.5–52.5), red if out of range
-    if (freq < 47.5 || freq > 52.5) {
-      el.style.color = '#ff6b6b'; // Red
-    } else {
-      el.style.color = '#51cf66'; // Green
-    }
+    el.style.color = (freq >= 47.5 && freq <= 52.5) ? '#51cf66' : '#ff6b6b';
   }
 }
 
@@ -603,184 +478,69 @@ function escapeHtml(str) {
 }
 ```
 
-### 2. Register the Builder
-
-Edit `public/js/components/index.js`:
+### 2. Register in `components/index.js`
 
 ```javascript
 import { buildFrequencyCard } from './frequencyCard.js';
-
-export const componentBuilders = {
-  // ... existing ...
-  'frequency-card': buildFrequencyCard
-};
+// ...
+'frequency-card': buildFrequencyCard,
 ```
 
-### 3. Register the Update
-
-Edit `public/js/updater.js`:
+### 3. Register in `updater.js`
 
 ```javascript
 import { updateFrequencyCard } from './components/frequencyCard.js';
-
-export function updateWithState(state) {
-  const activeLayout = dashboardConfig.dashboards.find(
-    db => db.id === dashboardConfig.activeDashboard
-  )?.layout || [];
-
-  // ... existing updates ...
-
-  if (activeLayout.some(b => b.type === 'frequency-card')) {
-    updateFrequencyCard(state);
-  }
-}
+// ...
+if (activeLayout.some(b => b.type === 'frequency-card')) updateFrequencyCard(state);
 ```
 
-### 4. Register in Settings
+### 4. Add to settings type dropdown + config panel + save handler
 
-Edit `public/settings.js`:
+Follow the pattern in Step 5 of "Adding a New Block Type" above.
 
-```html
-<option value="frequency-card">Frequency Card</option>
-```
+### 5. Map the metric
 
-### 5. (Optional) Add Configuration
+Go to **Settings** → data source → **+ Add Metric Mapping** → metric name `grid_frequency` → map to entity/topic/register.
 
-In `settings.js`, extend the config panel logic:
-
-```javascript
-else if (block.type === 'frequency-card') {
-  configPanel.innerHTML = `
-    <label>Title</label>
-    <input type="text" class="config-title" 
-      value="${escapeHtml(block.config?.title || '')}">
-    <button class="fetch-btn save-config">Save</button>
-  `;
-  configPanel.querySelector('.save-config').addEventListener('click', () => {
-    block.config = {
-      title: configPanel.querySelector('.config-title').value
-    };
-    saveConfig();
-  });
-}
-```
-
-### 6. Map the Metric
-
-1. Go to **Settings** → **Home Assistant**
-2. Click **+ Add Metric Mapping**
-3. Metric name: `grid_frequency`
-4. Entity: `sensor.grid_frequency` (or your HA entity)
-5. Click **Save**
-
-### 7. Test It
-
-1. Go to **Settings** → **Dashboard Layout**
-2. Click **+ Add Block**
-3. Select **Frequency Card**
-4. Click **Save All Settings**
-5. Return to main view – card appears and updates in real time ✨
+### 6. Add the block, save, refresh dashboard
 
 ---
 
-## ❓ FAQ & Troubleshooting
+## FAQ
 
-### Q: My custom block isn't showing up on the dashboard
+### My block isn't showing
 
-**Check these in order:**
+1. Builder registered in `components/index.js`?
+2. `<option>` added in `settings.js` type dropdown?
+3. Hard refresh browser (Ctrl+Shift+R)?
+4. No console errors?
+5. Block `enabled !== false` in config?
 
-1. ✅ Builder function exported from `components/myBlock.js`?
-2. ✅ Builder registered in `components/index.js`?
-3. ✅ `<option>` added in `settings.js`?
-4. ✅ Hard refresh browser (Ctrl+Shift+R)?
-5. ✅ No errors in browser console?
+### WebSocket not connecting
 
-Use the browser console to debug:
+- Reverse proxy may not support WebSocket upgrade.
+- Dashboard **still works** — falls back to 60s polling.
 
-```javascript
-// Check if builder is registered
-console.log(componentBuilders['my-block']);
+### Metric exists in latest_metrics but not in my block
 
-// Check if block is in layout
-console.log(dashboardConfig.dashboards);
-```
+- Metric names are **case-sensitive**.
+- Check `state.metrics` in browser console.
 
-### Q: WebSocket not connecting
+### How do I add a new chart range?
 
-**Likely causes:**
+Edit `charts.js` — add a range button, extend the data fetch in `refreshPowerChart()` or `refreshEnergyChart()`.
 
-- Reverse proxy not supporting WebSocket upgrade
-- Browser security policy blocking WebSocket
+### Can I have a static block (no live updates)?
 
-**Check:**
-
-1. Browser console for connection errors
-2. Network tab for failed WebSocket handshake
-3. Reverse proxy logs for `Upgrade` header handling
-4. Dashboard **still works** – falls back to polling every 60s
-
-### Q: Metric appears in `latest_metrics` but not in my block
-
-**Check:**
-
-1. Metric name is **case-sensitive** and matches exactly
-2. Block is in the active dashboard
-3. `state.metrics.your_metric` exists:
-
-```javascript
-export function updateMyBlock(state) {
-  console.log('Metrics:', state.metrics); // Log all metrics
-  const val = state.metrics?.your_metric?.value;
-  console.log('Your metric:', val);
-}
-```
-
-### Q: How do I add a new chart range (e.g., 1 year)?
-
-1. Edit `public/js/charts.js`
-2. Find `buildChartPower()` – extend the range selector buttons
-3. Add corresponding API query in `refreshPowerChart()`
-
-### Q: How do I update the aggregated state for my custom block without waiting 30s?
-
-Trigger a manual broadcast from the backend:
-
-```javascript
-// In your polling function
-const state = await buildDashboardState();
-broadcastDashboardState(state);
-```
-
-Or in the frontend:
-
-```javascript
-// Call the REST endpoint immediately
-const state = await fetch('/api/dashboard-state').then(r => r.json());
-updateWithState(state);
-```
-
-### Q: Can I have a block without state (static)?
-
-Yes! Your update function can be empty:
-
-```javascript
-export function updateMyBlock(state) {
-  // Intentionally empty – block is static
-}
-```
-
-The block still appears and updates every 30s (it just displays the same thing).
+Yes — the builder runs, the updater can be empty. It still appears and re-renders on tab switches.
 
 ---
 
-## 📚 Related Documentation
+## Related Docs
 
-- **[Main README](../README.md)** – Setup, features, usage
-- **[Knowledge Base](./KNOWLEDGE_BASE.md)** – Complete architecture, API reference, database schema
-- **[GitHub Issues](https://github.com/yourusername/energy-dashboard)** – Bug reports, feature requests
+- **[Main README](../README.md)** — setup, features, configuration reference
+- **[GitHub Issues](https://github.com/ashipaek0/epilykos)** — bug reports, feature requests
 
 ---
 
-**Happy coding!** 🚀
-
-If you have questions or run into issues, please open an issue on [GitHub](https://github.com/yourusername/energy-dashboard).
+**Happy coding!**

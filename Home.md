@@ -1,1 +1,1 @@
-Welcome to the energy-dashboard wiki!
+Welcome to the Epilykos wiki!

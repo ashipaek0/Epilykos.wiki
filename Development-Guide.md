@@ -500,7 +500,9 @@ FROM grid_status ORDER BY timestamp DESC LIMIT 1
 
 ### Docker Workflow
 
-The production site runs in Docker (`irunmole/epilykos:dev`), container name `epilykos`, port `8095` → `:3000`.
+The production site runs in Docker (`irunmole/epilykos:latest`, built automatically from `main`), container name `epilykos`, port `8095` → `:3000`.
+
+> **Note:** `irunmole/epilykos:dev` images are also built automatically (from the `dev` branch) by CI. These are intended for development/staging — production always runs `:latest`.
 
 **Static files** (`public/*.{html,css,js}`) — no restart needed, just `docker cp` and refresh browser:
 ```bash

@@ -29,6 +29,7 @@ This guide explains how to extend Epilykos with new visual blocks, data sources,
 | `dongle.js` | WiFi dongle TCP (Solarman/Modbus TCP, Felicity TCP) |
 | `external.js` | REST API polling |
 | `bms.js` | Bluetooth BMS bridge |
+| `tuya.js` | Tuya LAN polling + cloud OAuth fetch (Python bridges) |
 | `pvoutput.js` | PVOutput.org data export (outbound) |
 | `history.js` | Legacy history snapshots, role-based metric mapper |
 | `grid.js` | Grid status, timeline |
@@ -291,6 +292,93 @@ process.on('SIGINT', () => { /* same */ });
 ```
 
 ---
+
+## Tuya Data Source Architecture
+
+The Tuya integration uses a **dual Python bridge** pattern — cloud OAuth for one-time setup, local UDP/TCP for runtime polling.
+
+### Python Bridges (`modules/tuya_cloud.py` + `modules/tuya_bridge.py`)
+
+| Bridge | Purpose | Protocol |
+|--------|---------|----------|
+| `tuya_cloud.py` | Smart Life OAuth login + device/DP label fetch | HTTPS → Tuya Cloud API |
+| `tuya_bridge.py` | Per-device polling + connection testing | UDP broadcast + encrypted TCP (port 6668) |
+
+The cloud bridge uses `tuya_sharing.Manager` (OAuth QR flow) — no IoT Platform API keys needed. The user scans a QR code with the Smart Life app, and the bridge fetches all devices with their local keys and DP (Data Point) labels from `device.function`.
+
+**Critical:** DP labels come from per-device `update_device_specification()` calls, NOT the initial homes response. Do NOT monkey-patch this method — doing so leaves `device.function` empty and all DP labels blank.
+
+### Node.js Wrapper (`modules/tuya.js`)
+
+Wraps both Python bridges via `runBridge()`:
+
+```javascript
+function runBridge(script, args) {
+  return new Promise((resolve, reject) => {
+    execFile('python3', ['-u', script, ...args], { timeout: 60000, maxBuffer: 1024 * 1024 }, (err, stdout, stderr) => {
+      if (err) { /* parse JSON error from stdout/stderr */ return reject(...); }
+      resolve(JSON.parse(stdout.trim()));
+    });
+  });
+}
+```
+
+**Diagnostic pattern:** Python debug output goes to `stderr` — log it for Docker visibility:
+```javascript
+if (stderr && stderr.trim()) {
+  logger.debug(`Bridge stderr (${args[0]}): ${stderr.trim().slice(0, 10000)}`);
+}
+```
+
+### Cloud OAuth Flow
+
+1. **QR Generation:** `POST /api/tuya-generate-qr` → `tuya_cloud.py generate-qr <uid>` → returns QR token
+2. **Poll for Scan:** `POST /api/tuya-poll-login` (polled every 2s) → `tuya_cloud.py poll-login <qr_token> <uid>` → returns OAuth tokens
+3. **Fetch Devices:** `POST /api/tuya-fetch-oauth` → `tuya_cloud.py fetch-devices-oauth <token_info>` → returns device list with `mapping` (DP labels)
+4. **Frontend:** `populateTuyaDevicesFromCloud(devices)` merges into existing cards or creates new ones with DP rows
+
+### LAN Discovery
+
+`GET /api/tuya-discover` → `python3 -m tinytuya scan` (18-second UDP broadcast on ports 6666/6667/7000). The text output is parsed by `parseScanOutput()`:
+
+```javascript
+// Device IDs contain non-hex chars (p, j, s, q, u) — use full alphanumeric regex:
+const idMatch = line.match(/(?:Device\s*ID)[:=\s]+([a-zA-Z0-9]{10,})/i);
+const ipMatch  = line.match(/(?:Address)[:=\s]+(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})/i);
+```
+
+LAN IPs are auto-matched on Tuya tab load via `autoMatchTuyaLanIps()`. Cloud fetch does NOT provide LAN IPs — only the broadcast scan knows about local addresses.
+
+### DP (Data Point) Mapping
+
+Tuya devices expose DPs — numbered data points (e.g., DP 19 = Power, DP 20 = Voltage). The cloud fetch returns `device.function` as `{ dp_id: DeviceFunction(desc, name, code) }`.
+
+**Save format** (`tuya_devices` config):
+```json
+{
+  "dps": { "PV Power": "19", "Load Power": "18" },
+  "dpNames": { "Power": "19", "Voltage": "20" }
+}
+```
+
+- `dps`: `{ metricName → dpNumber }` — the active metric-to-DP mappings
+- `dpNames`: `{ label → dpNumber }` — all available DP labels (read-only, from cloud)
+
+DP rows render as `.metric-row` elements with `.dp-label` spans storing `data-dp`. The cloud fetch rebuilds these rows via `addTuyaDpRow()`.
+
+### Verify All
+
+`POST /api/tuya-verify-all` batch-tests all devices in one call. Each device is tested via `tuya_bridge.py test <dev_id> <ip> <key> <version>`. Devices without all three fields (dev_id, address, local_key) are skipped.
+
+### Key Files
+
+| File | Role |
+|------|------|
+| `modules/tuya.js` | Node.js wrapper — polling, scan parsing, verify-all |
+| `modules/tuya_cloud.py` | Cloud OAuth — QR login, device fetch, DP label extraction |
+| `modules/tuya_bridge.py` | LAN — per-device poll + test via TinyTuya |
+| `public/settings.js` | Frontend — device cards, cloud fetch handler, DP rows, Verify All |
+
 
 ## Settings UI Patterns
 

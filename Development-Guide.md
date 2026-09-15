@@ -39,8 +39,20 @@ This guide explains how to extend Epilykos with new visual blocks, data sources,
 | `metricsManager.js` | User-created metrics CRUD |
 | `dashboard-config.js` | Layout config (JSON) |
 | `backup.js` | Database backup/restore with WAL checkpointing, daily snapshots |
+| `circuitBreaker.js` | Async circuit breaker — opens after 5 consecutive failures, half-open probe after 60s |
+| `encryption.js` | Secrets at rest — `$enc1$` AES-256-GCM envelopes, persistent key in `data/encryption-key`, `SECRET_FIELDS` registry |
+| `metricSanity.js` | Source-agnostic implausible-jump guard for daily (resettable) energy counters |
+| `bmsWired.js` | Wired BMS poller (Modbus-RTU serial, RS-485/USB) — writes `bms_<device>_<field>` metrics |
+| `bmsAggregator.js` | Bank aggregation — combines raw `bms_<device>_<key>` into computed `bank_<output>` metrics |
+| `pvoutput.js` + `pvoutput/` | PVOutput.org data export (outbound push) + pull client/backfill/mapping |
 | `logger.js` | Winston logging |
 | `utils.js` | Grid state parser |
+
+### Services (`services/`)
+
+| Module | Responsibility |
+|--------|----------------|
+| `services/PollingManager.js` | Owns the 30s polling cycle — sequential per-source `getBreaker(id).execute(pollFn)` via `defaultRegistry()` of `{ id, pollFn }` entries |
 
 ### Frontend (`public/js/`)
 
@@ -65,9 +77,15 @@ All ES modules via `<script type="module">`.
 ### Data Flow
 
 ```
-Polling (30s) → buildDashboardState() → WebSocket broadcast
-    → Frontend updateWithState(state)
-    → Each block updater reads state.metrics
+Source polls (PollingManager 30s cycle, per-source breaker isolation)
+  → queueMetricWrite() buffer (classify-then-queue, no per-sample SQLite)
+  → flushMetrics() batch write in ONE transaction
+      triggers: 5s auto-flush · post-poll flush · flush-on-read · SIGTERM/SIGINT flushSync()
+  → buildDashboardState()
+  → WebSocket broadcast: full `dashboard-state` + additive `dashboard-delta`
+      (delta suppressed when empty, forced full every 3rd suppression;
+       delta >80% of full state → send full; 64KB message guard)
+  → Frontend: applyDelta() merge + IndexedDB cache → updateWithState(state) partial render
 Fallback: polling /api/dashboard-state every 60s
 ```
 
@@ -221,7 +239,7 @@ Export these functions:
 ```javascript
 module.exports = {
   loadProfiles,           // Load protocol profiles (if applicable)
-  pollName,               // Main poll function called from pollAllSources()
+  pollName,               // Main poll function registered as { id, pollFn } in PollingManager defaultRegistry()
   testNameConnection,     // Test button handler for settings UI
   shutdownName,           // Graceful close (for persistent connections)
   restartName,            // Reconnect on settings save (if applicable)
@@ -242,38 +260,45 @@ availableProfiles = newArray;
 
 ### 2. Metric Storage Pattern
 
-Always guard against non-numeric values — the `metrics` and `latest_metrics` tables have `value REAL` columns that silently reject strings:
+Never write to SQLite per-sample. Use the classify-then-queue pattern — numeric values go in `value`, anything else (booleans, strings) goes in `value_text`/`value_type` with `value: null`. `flushMetrics()` batch-writes the whole buffer in ONE transaction (see `modules/mqtt.js` `saveMetric`):
 
 ```javascript
-const now = Math.floor(Date.now() / 1000);
-for (const [metric, value] of Object.entries(results)) {
-  if (typeof value !== 'number' || isNaN(value)) continue;
-  getMetricInsert().run(now, metric, value);
-  getLatestUpsert().run(metric, value, now);
+function saveMetric(metricName, rawValue, timestamp) {
+  const num = parseFloat(rawValue);
+  if (!isNaN(num) && num === Number(rawValue)) {
+    queueMetricWrite({ metric: metricName, value: num, timestamp });
+  } else {
+    const strVal = typeof rawValue === 'boolean' ? String(rawValue) : String(rawValue).trim();
+    const lower = strVal.toLowerCase();
+    const isBool = lower === 'on' || lower === 'off' || lower === 'true' || lower === 'false' || typeof rawValue === 'boolean';
+    const type = isBool ? 'boolean' : 'string';
+    const displayVal = isBool ? lower : strVal;
+    queueMetricWrite({ metric: metricName, value: null, value_text: displayVal, value_type: type, timestamp });
+  }
 }
 ```
 
-### 3. Prepared Statements — Lazy Module-Scoped Pattern
+Flush triggers: 5s auto-flush (`startMetricAutoFlush()`), post-poll flush in `pollAllSources()`, flush-on-read in `modules/metrics.js`, `flushSync()` on SIGTERM/SIGINT. Config/`grid_status` writes are NEVER buffered — only `metrics`/`latest_metrics` rows go through the queue.
 
-Never call `db.prepare()` inside a poll function — each call re-compiles the SQL:
+### 3. Prepared Statements — Single Transaction in flushMetrics
+
+Writers no longer hold prepared statements. `flushMetrics()` in `modules/database.js` prepares all six statement shapes (numeric/text × plain/unit variants) once per flush and runs the batch inside a single `db.transaction()`. Poll modules just call `queueMetricWrite()` — never `db.prepare()` or `db.run()` per sample.
+
+### 4. Server Integration (`server.js` + `services/PollingManager.js`)
+
+To add a source to the poll cycle, register a `{ id, pollFn }` entry in `PollingManager`'s `defaultRegistry()` (`services/PollingManager.js`) — do NOT add `await pollName()` calls to a `pollAllSources` loop:
 
 ```javascript
-let stmt = null;
-function getStmt() {
-  if (!stmt) stmt = db.prepare('INSERT INTO metrics (timestamp, metric, value) VALUES (?, ?, ?)');
-  return stmt;
-}
+{ id: 'mydriver', pollFn: () => require('../modules/mydriver').pollMyDriver() },
 ```
 
-### 4. Server Integration (`server.js`)
-
-Six insertion points:
+Each cycle runs sequentially as `getBreaker(id).execute(pollFn)` (5-fail/60s isolation), followed by a post-poll `flushMetrics()` so same-cycle readers (grid/solar/history, broadcast) see fresh data. Other insertion points (unchanged):
 
 | Location | Change |
 |----------|--------|
 | ~31 (imports) | `const { pollName, testNameConnection, ... } = require('./modules/name');` |
 | ~67 (init) | Call init/loadProfiles function after existing profile loaders |
-| ~231 (poll loop) | `await pollName();` in `pollAllSources()` |
+| ~231 (poll loop) | Register `{ id, pollFn }` in `PollingManager` `defaultRegistry()` — `pollAllSources()` just runs `pollingManager.runCycle()` |
 | ~620 (API endpoints) | Add 3 endpoints: profiles list, ports list, test connection |
 | ~722 (settings hook) | Add restart trigger on config save |
 | ~1054 (shutdown) | Add SIGTERM/SIGINT handlers calling `shutdownName()` |
@@ -525,6 +550,38 @@ Without this, the `.db` file may have an incomplete transaction log, making the 
 
 ---
 
+## Secrets at Rest
+
+Credentials in the `config` table are encrypted with `$enc1$` AES-256-GCM envelopes (`modules/encryption.js`). The 32-byte raw key lives in `data/encryption-key` (override via `ENC_KEY_FILE`); it is created on first boot and persists across restarts.
+
+### SECRET_FIELDS Registry
+
+`SECRET_FIELDS` in `modules/encryption.js` maps `configKey → [leaf field names]`:
+
+- `[]` (empty) = the whole config value is itself the secret (scalar top-level keys, e.g. `solcast_api_key`, `mqtt_password`, `ha_token`).
+- Non-empty = the listed LEAF field names are encrypted wherever they appear in that config value (objects and arrays recursed, case-insensitive match), e.g. `mqtt_devices → ['password']`, `ha_devices → ['token']`, `tuya_devices → ['local_key']`, `tuya_cloud → ['access_token', 'refresh_token']`, `pvoutput_config → ['api_key']`.
+
+To add a new secret: add the key (scalar) or leaf field (nested blob) to `SECRET_FIELDS` — the read/write paths pick it up automatically.
+
+### Symmetric Read/Write Paths
+
+`setConfig()` encrypts via `encryptConfigValue()`; `getConfig()` decrypts via `decryptConfigValue()` (`modules/database.js`). Encryption is idempotent — values already holding an envelope are left alone — and decryption passes non-envelopes through untouched (partial-migration safety).
+
+### Boot Migration
+
+`migrateSecretsToEncrypted()` runs at boot: a one-time plaintext→`$enc1$` migration over `SECRET_FIELDS` keys present in `config`. Idempotent (envelopes skipped, safe to re-run — re-run migrates 0), runs inside a single transaction, returns `{ migrated, skipped }`.
+
+### Bulk-Writer Routing
+
+Bulk settings saves (e.g. the `server.js` bulk save endpoint) route through `setConfig` **per key**, so every key still passes through `encryptConfigValue()`. Never bypass `setConfig()` with a raw `INSERT INTO config` — the secret would land in plaintext.
+
+### Deploy Backup Rule
+
+- Back up `data/energy.db` **BEFORE** deploying.
+- Back up `data/encryption-key` **AFTER first boot** (it doesn't exist until the first boot creates it). Without the key file, encrypted config values are unrecoverable — back both up together and keep them in sync.
+
+---
+
 ## Performance Best Practices
 
 ### Prepared Statements
@@ -643,20 +700,31 @@ Some fixes need to run on production but should NOT be committed to git (e.g., D
 
 ## Common Pitfalls
 
-### 1. `serialport` v8 Import Trap (Critical)
+### 1. `serialport` v13 Import Pattern (Critical)
 
-In `serialport` v8.x, the `SerialPort` constructor is the **default** export, not a named export:
+The repo is on `serialport` v13 (`^13.0.0` in `package.json`), which uses **named-only exports** plus an **options-object constructor** (see `modules/rs232.js`):
 
 ```javascript
-// ❌ Wrong — SerialPort is undefined at runtime
+// ✅ Correct for v13
 const { SerialPort } = require('serialport');
+const { ReadlineParser } = require('@serialport/parser-readline');
+const { DelimiterParser } = require('@serialport/parser-delimiter');
 
-// ✅ Correct
-const SerialPort = require('serialport');
-const ReadlineParser = require('@serialport/parser-readline');
+const port = new SerialPort({
+  path: device.port,
+  baudRate: device.baudRate,
+  dataBits: 8,
+  parity: 'none',
+  stopBits: 1,
+});
 ```
 
-Everything silently fails with the destructured import — no error, just no data.
+```javascript
+// ❌ Wrong — v13 has no default export; SerialPort would be undefined
+const SerialPort = require('serialport');
+```
+
+Do NOT copy `serialport` v8-era snippets (default-export style) from old docs or the web — on v13 they silently fail with no data and no error.
 
 ### 2. Metric Value NaN Guarding
 
@@ -786,6 +854,23 @@ Each block in the dashboard editor has:
 - Background colour picker (`block.bgColor`)
 - Transparency checkbox (`block.transparent`)
 - Config button for per-block settings (metrics, title, etc.)
+
+---
+
+## Test Suite
+
+Run the full suite with:
+
+```bash
+node test/run-all.js   # or: npm test
+```
+
+- **Auto-discovery**: `run-all.js` scans BOTH `test/` and `tests/` for `*.test.js` — any new fixture file is included automatically, no list to edit. Helper scripts that don't end in `.test.js` (e.g. `tests/rs232-simulator.js`) are excluded.
+- **Plain-node, exit-code gating**: fixtures are framework-free `assert` scripts; a non-zero exit from any fixture fails the run. Suite is currently 33/33 (20 in `test/`, 13 in `tests/`).
+- **Isolation — never touch the real DB**: fixtures that need a database `chdir` into a fresh `fs.mkdtempSync` scratch dir before requiring `modules/database` (see `test/metric-buffer.test.js`), so the real `data/energy.db` is never touched.
+- **Portable paths**: use `__dirname`-relative paths (`path.join(__dirname, ...)`), never hardcoded absolute paths.
+
+When adding a test, drop a `*.test.js` file in the matching directory and run `node test/run-all.js` to confirm the count went up and everything stays green.
 
 ---
 
